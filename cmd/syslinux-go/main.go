@@ -24,7 +24,7 @@ func main() {
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: syslinux-go <inspect|compare> [-partition 1] IMAGE [IMAGE]")
+		return errors.New("usage: syslinux-go <inspect|compare|map-file> [-partition 1] IMAGE [IMAGE|SHORT_PATH]")
 	}
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -40,6 +40,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			return errors.New("inspect requires one image")
 		}
 		result, err = syslinux.InspectImage(ctx, syslinux.ImageTarget{Path: fs.Arg(0), Partition: *partition})
+	case "map-file":
+		if fs.NArg() != 2 {
+			return errors.New("map-file requires an image and a volume-relative short path")
+		}
+		result, err = syslinux.MapImageFile(ctx, syslinux.ImageTarget{Path: fs.Arg(0), Partition: *partition}, fs.Arg(1))
 	case "compare":
 		if fs.NArg() != 2 {
 			return errors.New("compare requires before and after images")
@@ -48,7 +53,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			syslinux.ImageTarget{Path: fs.Arg(0), Partition: *partition},
 			syslinux.ImageTarget{Path: fs.Arg(1), Partition: *partition})
 	default:
-		return fmt.Errorf("unknown command %q; expected inspect or compare", args[0])
+		return fmt.Errorf("unknown command %q; expected inspect, compare, or map-file", args[0])
 	}
 	if err != nil {
 		return err

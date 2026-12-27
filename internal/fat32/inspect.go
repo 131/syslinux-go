@@ -67,11 +67,11 @@ func Inspect(r io.ReaderAt, size int64, partition int) (Layout, error) {
 	if err != nil {
 		return Layout{}, fmt.Errorf("read partition %d boot sector: %w", partition, err)
 	}
-	serial, err := inspectBPB(boot[:], start, sectors)
+	geometry, err := inspectBPB(boot[:], start, sectors)
 	if err != nil {
 		return Layout{}, fmt.Errorf("partition %d: %w", partition, err)
 	}
-	return Layout{Partition: partition, PartitionOffset: offset, PartitionSize: length, SectorSize: sectorSize, VolumeSerial: serial}, nil
+	return Layout{Partition: partition, PartitionOffset: offset, PartitionSize: length, SectorSize: sectorSize, VolumeSerial: geometry.serial}, nil
 }
 
 func mbrEntry(mbr []byte, slot int) []byte {
@@ -97,16 +97,21 @@ func readSector(r io.ReaderAt, offset int64) ([sectorSize]byte, error) {
 	return sector, nil
 }
 
-func inspectBPB(boot []byte, start, sectors uint32) (uint32, error) {
+type geometry struct {
+	serial, root, lastCluster           uint32
+	clusterSectors, fatStart, dataStart int64
+}
+
+func inspectBPB(boot []byte, start, sectors uint32) (geometry, error) {
 	le := binary.LittleEndian
 	if le.Uint16(boot[11:13]) != sectorSize {
-		return 0, fmt.Errorf("BPB must specify 512-byte logical sectors")
+		return geometry{}, fmt.Errorf("BPB must specify 512-byte logical sectors")
 	}
 	if le.Uint32(boot[28:32]) != start || le.Uint32(boot[32:36]) != sectors {
-		return 0, fmt.Errorf("BPB start or length disagrees with MBR partition")
+		return geometry{}, fmt.Errorf("BPB start or length disagrees with MBR partition")
 	}
 	if le.Uint16(boot[17:19]) != 0 || le.Uint16(boot[19:21]) != 0 || le.Uint16(boot[22:24]) != 0 || le.Uint16(boot[42:44]) != 0 {
-		return 0, fmt.Errorf("BPB does not describe FAT32 version 0.0")
+		return geometry{}, fmt.Errorf("BPB does not describe FAT32 version 0.0")
 	}
 
 	clusterSectors := uint64(boot[13])
@@ -114,26 +119,51 @@ func inspectBPB(boot []byte, start, sectors uint32) (uint32, error) {
 	fatCount := uint64(boot[16])
 	fatSectors := uint64(le.Uint32(boot[36:40]))
 	if clusterSectors == 0 || clusterSectors > 128 || clusterSectors&(clusterSectors-1) != 0 || reserved == 0 || fatCount == 0 || fatSectors == 0 {
-		return 0, fmt.Errorf("invalid BPB cluster, reserved-sector or FAT geometry")
+		return geometry{}, fmt.Errorf("invalid BPB cluster, reserved-sector or FAT geometry")
 	}
 	dataStart := reserved + fatCount*fatSectors
 	if dataStart >= uint64(sectors) {
-		return 0, fmt.Errorf("FATs leave no room for the data area")
+		return geometry{}, fmt.Errorf("FATs leave no room for the data area")
 	}
 	clusters := (uint64(sectors) - dataStart) / clusterSectors
 	// Data clusters start at 2 and must not reach the reserved FAT32 values.
 	if clusters < 65525 || clusters+1 > 0x0fffffef {
-		return 0, fmt.Errorf("cluster count %d is outside the FAT32 range", clusters)
+		return geometry{}, fmt.Errorf("cluster count %d is outside the FAT32 range", clusters)
 	}
 	if fatSectors*(sectorSize/4) < clusters+2 {
-		return 0, fmt.Errorf("FAT is too small for the data area")
+		return geometry{}, fmt.Errorf("FAT is too small for the data area")
 	}
 	root := uint64(le.Uint32(boot[44:48]))
 	if root < 2 || root > clusters+1 {
-		return 0, fmt.Errorf("root cluster is outside the data area")
+		return geometry{}, fmt.Errorf("root cluster is outside the data area")
 	}
 	if boot[66] != 0x29 {
-		return 0, fmt.Errorf("missing extended BPB signature for volume serial")
+		return geometry{}, fmt.Errorf("missing extended BPB signature for volume serial")
 	}
-	return le.Uint32(boot[67:71]), nil
+	active := uint64(0)
+	if flags := le.Uint16(boot[40:42]); flags&0x80 != 0 {
+		active = uint64(flags & 0x0f)
+		if active >= fatCount {
+			return geometry{}, fmt.Errorf("active FAT index is outside the FAT count")
+		}
+	}
+	return geometry{
+		serial: le.Uint32(boot[67:71]), root: uint32(root), lastCluster: uint32(clusters + 1),
+		clusterSectors: int64(clusterSectors), fatStart: int64(reserved + active*fatSectors), dataStart: int64(dataStart),
+	}, nil
+}
+
+// VolumeDataSectors returns the data area bounds in sectors relative to this
+// FAT32 volume. It does not need an MBR or a block device.
+func VolumeDataSectors(boot [sectorSize]byte) (first, limit uint64, err error) {
+	if boot[510] != 0x55 || boot[511] != 0xaa {
+		return 0, 0, fmt.Errorf("missing FAT32 boot sector signature")
+	}
+	le := binary.LittleEndian
+	size := le.Uint32(boot[32:36])
+	g, err := inspectBPB(boot[:], le.Uint32(boot[28:32]), size)
+	if err != nil {
+		return 0, 0, err
+	}
+	return uint64(g.dataStart), uint64(size), nil
 }

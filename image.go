@@ -23,6 +23,58 @@ type ImageTarget struct {
 // ImageLayout describes the selected FAT32 partition. Sizes and offsets are bytes.
 type ImageLayout fat32.Layout
 
+// SectorExtent counts contiguous logical sectors relative to the FAT32 volume.
+// The last extent may include padding after the last logical byte of the file.
+type SectorExtent struct {
+	Start int64
+	Count int64
+}
+
+// FileSectorMap describes the sectors occupied by a file in logical file order.
+type FileSectorMap struct {
+	Layout  ImageLayout
+	Size    int64 // File size in bytes.
+	Extents []SectorExtent
+}
+
+// MapImageFile follows the actual FAT32 allocation of an ASCII 8.3 file path
+// such as syslinux/ldlinux.sys. It never modifies the image. Extents are not
+// sorted by disk position: they describe the order in which to read the file.
+func MapImageFile(ctx context.Context, target ImageTarget, path string) (FileSectorMap, error) {
+	f, _, layout, err := openImage(ctx, target)
+	if err != nil {
+		return FileSectorMap{}, err
+	}
+	defer f.Close()
+	file, err := fat32.MapFile(ctx, f, fat32.Layout(layout), path)
+	if err != nil {
+		return FileSectorMap{}, err
+	}
+	result := FileSectorMap{Layout: layout, Size: file.Size, Extents: make([]SectorExtent, len(file.Extents))}
+	for i, extent := range file.Extents {
+		result.Extents[i] = SectorExtent(extent)
+	}
+	return result, nil
+}
+
+// MapFAT32Volume returns the file allocation on an already verified, exclusively
+// held FAT32 volume. The supplied reader starts at volume sector zero and may
+// require 512-byte aligned reads. The caller owns the handle and all writes.
+func MapFAT32Volume(ctx context.Context, r io.ReaderAt, size int64, serial uint32, path string) (int64, []SectorExtent, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
+	file, err := fat32.MapVolumeFile(ctx, r, size, serial, path)
+	if err != nil {
+		return 0, nil, err
+	}
+	extents := make([]SectorExtent, len(file.Extents))
+	for i, extent := range file.Extents {
+		extents[i] = SectorExtent(extent)
+	}
+	return file.Size, extents, nil
+}
+
 // Difference reports changes between two images with the same selected FAT32 layout.
 // It does not establish whether either image boots or whether changes are correct.
 type Difference struct {

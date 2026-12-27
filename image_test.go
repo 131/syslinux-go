@@ -97,3 +97,38 @@ func TestInspectImageValidatesFileAndExpectedSerial(t *testing.T) {
 		t.Fatalf("cancellation not propagated: %v", err)
 	}
 }
+
+func TestMapImageFileReportsVolumeRelativeExtents(t *testing.T) {
+	path := makeImage(t, "loader.img", false)
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(data []byte, offset int64) {
+		t.Helper()
+		if _, err := f.WriteAt(data, offset); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const dataStart = 32 + 2*550
+	var entry [32]byte
+	copy(entry[:], "LDLINUX SYS")
+	entry[11] = 0x20
+	binary.LittleEndian.PutUint16(entry[26:], 5)
+	binary.LittleEndian.PutUint32(entry[28:], 700)
+	write(entry[:], (startLBA+dataStart)*sectorSize)
+	for cluster, next := range map[int64]uint32{5: 20, 20: 0x0fffffff} {
+		var link [4]byte
+		binary.LittleEndian.PutUint32(link[:], next)
+		write(link[:], (startLBA+32)*sectorSize+4*cluster)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := syslinux.MapImageFile(t.Context(), syslinux.ImageTarget{Path: path, Partition: 1}, "ldlinux.sys")
+	if err != nil || got.Layout.PartitionOffset != startLBA*sectorSize || got.Size != 700 || len(got.Extents) != 2 ||
+		got.Extents[0] != (syslinux.SectorExtent{Start: dataStart + 3, Count: 1}) ||
+		got.Extents[1] != (syslinux.SectorExtent{Start: dataStart + 18, Count: 1}) {
+		t.Fatalf("file map: %+v, %v", got, err)
+	}
+}
